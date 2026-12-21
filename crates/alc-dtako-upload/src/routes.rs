@@ -59,7 +59,7 @@ use crate::dvr::{
 };
 use crate::events::{collect_etags, collect_events, EtagsQuery, EventsError, EventsQuery};
 use crate::ingest::{ingest_upload, rerun_upload, IngestError, IngestLimits, IngestOutcome};
-use crate::logs::{BulkUpsertResponse, DtakologInput};
+use crate::logs::{BulkQuery, BulkUpsertResponse, DtakologInput};
 use crate::pg::{self, PendingUploadRow, UploadRow};
 use crate::recalc::{next_recalc_event, recalc_pending, PendingOutcome, RecalcRun};
 use crate::split::{split_upload, LogLevel, LogSink, SplitError};
@@ -683,18 +683,23 @@ fn machine_db_failure(log: &LogSink, what: &str, e: &tokio_postgres::Error) -> S
 }
 
 /// 車両の現在地のログの一括 upsert。空の配列は DB を引かずに 0 件で返す。
+/// query `on_conflict=skip` なら既に在る行は上書きせずに飛ばす (件数は実際に入った行だけ)。それ以外の値は 400 (本文は空)。
 async fn dtakologs_bulk(
     State(state): State<DtakoState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
+    query: Result<Query<BulkQuery>, QueryRejection>,
     Json(records): Json<Vec<DtakologInput>>,
 ) -> Result<Json<BulkUpsertResponse>, StatusCode> {
+    let Ok(Query(query)) = query else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
     if records.is_empty() {
         return Ok(Json(BulkUpsertResponse::empty()));
     }
     let total = records.len();
     let affected = {
         let mut client = state.pg.lock().await;
-        pg::dtakologs_bulk_upsert(&mut client, tenant_id, records).await
+        pg::dtakologs_bulk_upsert(&mut client, tenant_id, records, query.on_conflict()).await
     };
     let affected = affected.map_err(|e| machine_db_failure(&state.log, "dtako-logs bulk", &e))?;
     Ok(Json(BulkUpsertResponse::upserted(affected, total)))

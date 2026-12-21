@@ -14,6 +14,7 @@
 //! - [`tickets`] (W5c-5): 車両のエラーの起票 (`/dtako/tickets*` の 5 口。起票・結果の反映・一覧・1 件・close_token で閉じる)
 //! - [`logs_archive`] (W9): 車両の現在地のログの退避 (定時実行の [`logs_archive::run`]) と書き戻しの内部の口 `POST /internal/archive/restore`
 //! - [`print_docs`]: 日報・ETC利用明細書の PDF の置き場 (`POST /dtako/print-docs`・`GET /dtako/print-docs/recent`・`GET /dtako/print-docs/{unko_no}/{kind}`。DB は使わず R2 だけ。Refs ippoan/alc-app#1191)
+//! - [`pdf_flate`]: 終端の欠けた FlateDecode stream を圧縮し直し、xref 表を作り直す (`print_docs` が置く前に通す。Refs ippoan/alc-app#1191)
 //! - [`logs`] / [`dvr`]: 機械の取り込み (車両の現在地のログの一括 upsert・DVR の動画通知と実体) の入力の型・検査・応答の形 (W5a)
 //!
 //! tenant ヘッダーの layer (`alc_core_wasm::require_tenant_header`) は載せる側 (直下の worker) が掛ける。
@@ -24,6 +25,7 @@ pub mod events;
 pub mod ingest;
 pub mod logs;
 pub mod logs_archive;
+pub mod pdf_flate;
 pub mod pg;
 pub mod print_docs;
 pub mod recalc;

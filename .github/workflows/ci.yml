@@ -90,7 +90,7 @@ jobs:
           awk '/Running.*tests\/archive_flow\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/alc-dtako-upload-test.txt" \
             | grep -Eq '^test result: ok\. 9 passed; 0 failed; 0 ignored'
           awk '/Running.*tests\/print_docs_flow\.rs \(/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/alc-dtako-upload-test.txt" \
-            | grep -Eq '^test result: ok\. 7 passed; 0 failed; 0 ignored'
+            | grep -Eq '^test result: ok\. 11 passed; 0 failed; 0 ignored'
           awk '/Running.*unittests src\/lib\.rs \(.*alc_pdf-/{f=1} f && /^test result:/{print; exit}' "$RUNNER_TEMP/alc-dtako-upload-test.txt" \
             | grep -Eq '^test result: ok\. 10 passed; 0 failed; 0 ignored'
           # -p を付けないと直下の package (worker) だけが対象になり、報告が空になる

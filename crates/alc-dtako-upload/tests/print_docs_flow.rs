@@ -11,9 +11,11 @@ mod embedded;
 #[allow(dead_code)]
 mod fakes;
 
+use std::io::Write as _;
 use std::sync::Arc;
 
 use alc_core_wasm::TenantId;
+use alc_dtako_upload::pdf_flate::{repair_truncated_flate, repair_with_limits};
 use alc_dtako_upload::print_docs::MAX_PDF_BYTES;
 use alc_dtako_upload::routes::{tenant_router, DtakoState};
 use alc_dtako_upload::split::LogLevel;
@@ -26,6 +28,8 @@ use base64::Engine as _;
 use chrono::DateTime;
 use embedded::{Embedded, Held, APP_ROLE};
 use fakes::{FakeSleeper, FakeStore, Logs};
+use flate2::write::ZlibEncoder;
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use futures_util::lock::Mutex;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -648,4 +652,350 @@ async fn one_returns_the_newest_pdf_within_seven_days() {
         )
     );
     ctx.finish().await;
+}
+
+// --- 終端の欠けた FlateDecode stream の修復 (`pdf_flate`。Refs ippoan/alc-app#1191) ---
+// PDF はここで合成する (古典的な xref 表の小さな PDF)。中身は作り物。
+
+/// 終わりまで圧縮した zlib データ (正常)。
+fn zlib_full(raw: &[u8]) -> Vec<u8> {
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    e.write_all(raw).unwrap();
+    e.finish().unwrap()
+}
+
+/// `flush` までで `finish` しない zlib データ (終端ブロックと adler32 が無い)。
+fn zlib_truncated(raw: &[u8]) -> Vec<u8> {
+    let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
+    e.write_all(raw).unwrap();
+    e.flush().unwrap();
+    e.get_ref().clone()
+}
+
+/// stream の object の中身 (`obj` と `endobj` の間)。
+fn stream_obj(dict: &str, eol: &str, data: &[u8]) -> Vec<u8> {
+    let head = format!("<< {dict} >>\nstream{eol}");
+    [head.as_bytes(), data, b"\nendstream"].concat()
+}
+
+/// 古典的な xref 表の PDF。`objects` は (番号, `obj` と `endobj` の間)。載っていない番号は free。trailer の辞書に `extra` を足す。
+fn classic_pdf(objects: &[(usize, Vec<u8>)], size: usize, extra: &str) -> Vec<u8> {
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = vec![None; size];
+    for (num, body) in objects {
+        offsets[*num] = Some(out.len());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        out.extend_from_slice(body);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    for at in offsets {
+        let line = match at {
+            Some(at) => format!("{at:010} 00000 n \n"),
+            None => "0000000000 65535 f \n".to_owned(),
+        };
+        out.extend_from_slice(line.as_bytes());
+    }
+    let trailer =
+        format!("trailer\n<< /Size {size} /Root 1 0 R{extra} >>\nstartxref\n{xref}\n%%EOF\n");
+    out.extend_from_slice(trailer.as_bytes());
+    out
+}
+
+fn catalog() -> Vec<(usize, Vec<u8>)> {
+    vec![
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec()),
+    ]
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `at` から始まる stream の object の (`/Length` の値, データ)。データの後ろが `endstream` であることも確かめる。
+fn stream_at(pdf: &[u8], at: usize) -> (usize, Vec<u8>) {
+    let obj = &pdf[at..];
+    let l = find(obj, b"/Length ").unwrap() + 8;
+    let digits = obj[l..].iter().take_while(|b| b.is_ascii_digit()).count();
+    let n: usize = std::str::from_utf8(&obj[l..l + digits])
+        .unwrap()
+        .parse()
+        .unwrap();
+    let s = find(obj, b"stream").unwrap() + 6;
+    let s = s + if obj[s..].starts_with(b"\r\n") { 2 } else { 1 };
+    assert!(obj[s + n..].starts_with(b"\nendstream"));
+    (n, obj[s..s + n].to_vec())
+}
+
+/// xref 表の各行 (`startxref` の指す先から)。`startxref` が `xref` を指すことも確かめる。
+fn xref_rows(pdf: &[u8]) -> Vec<(usize, u16, bool)> {
+    let tail = std::str::from_utf8(&pdf[pdf.len() - 40..]).unwrap_or_default();
+    let tail = tail.rsplit("startxref\n").next().unwrap();
+    let at: usize = tail.lines().next().unwrap().parse().unwrap();
+    let text = String::from_utf8_lossy(&pdf[at..]).into_owned();
+    let mut lines = text.lines();
+    assert_eq!(lines.next(), Some("xref"));
+    let size: usize = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    lines
+        .take(size)
+        .map(|l| {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            (
+                parts[0].parse().unwrap(),
+                parts[1].parse().unwrap(),
+                parts[2] == "n",
+            )
+        })
+        .collect()
+}
+
+/// 終端の欠けた stream を持つ PDF の作り物: CRLF の後・`/Length1` 付きのフォント (4) と LF の後の中身 (7) が終端欠け、
+/// 正常な FlateDecode (3) と FlateDecode でない stream (6)。番号 0・5 は欠け。
+struct Truncated {
+    input: Vec<u8>,
+    font: Vec<u8>,
+    content: Vec<u8>,
+    intact: Vec<u8>,
+}
+
+fn truncated_fixture() -> Truncated {
+    let font: Vec<u8> = (0..4000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let content = b"BT /F1 12 Tf 72 712 Td (dummy) Tj ET\n".repeat(20);
+    let intact = zlib_full(b"q 1 0 0 1 0 0 cm Q");
+    let font_z = zlib_truncated(&font);
+    let content_z = zlib_truncated(&content);
+    let mut objects = catalog();
+    let font_dict = format!(
+        "/Length1 {} /Length {} /Filter /FlateDecode",
+        font.len(),
+        font_z.len()
+    );
+    let intact_dict = format!("/Filter /FlateDecode /Length {}", intact.len());
+    let content_dict = format!("/Length {} /Filter [/FlateDecode]", content_z.len());
+    objects.push((3, stream_obj(&intact_dict, "\n", &intact)));
+    objects.push((4, stream_obj(&font_dict, "\r\n", &font_z)));
+    objects.push((6, stream_obj("/Length 5", "\n", b"BT ET")));
+    objects.push((7, stream_obj(&content_dict, "\n", &content_z)));
+    let input = classic_pdf(&objects, 8, " /Info 2 0 R");
+    Truncated {
+        input,
+        font,
+        content,
+        intact,
+    }
+}
+
+/// 直った PDF: 終端欠けの stream は StreamEnd まで伸長でき中身が元と同じ・`/Length` が実バイト数と一致、xref の各行の位置に
+/// `N 0 obj` があり番号の欠けは free、`startxref` が `xref` を指す。正常な stream・FlateDecode でない stream・直した最初の
+/// `/Length` より前はバイト列のまま。trailer の辞書は元のまま。
+fn assert_repaired(stored: &[u8], f: &Truncated) {
+    assert_ne!(stored, f.input);
+    let rows = xref_rows(stored);
+    assert_eq!(rows.len(), 8);
+    for (num, (at, gen, used)) in rows.iter().enumerate() {
+        if [0, 5].contains(&num) {
+            assert_eq!((*at, *gen, *used), (0, 65535, false), "{num}");
+        } else {
+            assert!(used, "{num}");
+            assert!(
+                stored[*at..].starts_with(format!("{num} 0 obj").as_bytes()),
+                "{num}"
+            );
+        }
+    }
+    for (num, raw) in [(4, f.font.as_slice()), (7, f.content.as_slice())] {
+        let (n, data) = stream_at(stored, rows[num].0);
+        assert_eq!(n, data.len());
+        let mut z = Decompress::new(true);
+        let mut out = Vec::with_capacity(raw.len() + 1);
+        let status = z
+            .decompress_vec(&data, &mut out, FlushDecompress::Finish)
+            .unwrap();
+        assert_eq!((status, out.as_slice()), (Status::StreamEnd, raw), "{num}");
+        assert_eq!(z.total_in(), n as u64, "{num}");
+    }
+    let intact = (f.intact.len(), f.intact.clone());
+    assert_eq!(stream_at(stored, rows[3].0), intact);
+    assert_eq!(stream_at(stored, rows[6].0), (5, b"BT ET".to_vec()));
+    let font_length = rows[4].0 + find(&stored[rows[4].0..], b"/Length ").unwrap() + 8;
+    assert_eq!(stored[..font_length], f.input[..font_length]);
+    let trailer = b"trailer\n<< /Size 8 /Root 1 0 R /Info 2 0 R >>\nstartxref\n";
+    assert!(find(stored, trailer).is_some());
+    assert!(stored.ends_with(b"%%EOF\n"));
+}
+
+/// 置く: 終端の欠けた stream を圧縮し直し、`/Length` と xref を作り直してから保存先に置く。
+#[tokio::test(flavor = "multi_thread")]
+async fn post_repairs_truncated_flate_streams() {
+    let ctx = Ctx::start().await;
+    let t = Uuid::new_v4();
+    let f = truncated_fixture();
+    let (status, _) = ctx.post(t, &body("1234567", "daily", NOW, &f.input)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (stored, _) = ctx
+        .store
+        .object(&key(t, "2026-12-21", "1234567", "daily"))
+        .unwrap();
+    assert_repaired(&stored, &f);
+    assert!(ctx.logs.all().is_empty());
+    ctx.finish().await;
+}
+
+/// 1 件: 取り込み口で直す前に置いた終端欠けの PDF も、読み出しの口で直して返す (保存先の中身は変えない)。
+/// 正常な PDF はバイト列のまま返す。
+#[tokio::test(flavor = "multi_thread")]
+async fn one_returns_repaired_pdf_for_stored_truncated_pdf() {
+    let ctx = Ctx::start().await;
+    let t = Uuid::new_v4();
+    let f = truncated_fixture();
+    let k = key(t, "2026-12-20", "500", "etc");
+    ctx.store.seed(&k, f.input.clone(), "application/pdf");
+    let (status, bytes, content_type) = ctx.get(t, "/dtako/print-docs/500/etc").await;
+    assert_eq!(
+        (status, content_type.as_str()),
+        (StatusCode::OK, "application/pdf")
+    );
+    assert_repaired(&bytes, &f);
+    assert_eq!(ctx.store.object(&k).unwrap().0, f.input);
+
+    let raw = b"BT ET\n".repeat(50);
+    let full = zlib_full(&raw);
+    let mut objects = catalog();
+    let dict = format!("/Length {} /Filter /FlateDecode", full.len());
+    objects.push((3, stream_obj(&dict, "\n", &full)));
+    let intact = classic_pdf(&objects, 4, "");
+    let k = key(t, "2026-12-21", "600", "daily");
+    ctx.store.seed(&k, intact.clone(), "application/pdf");
+    let (status, bytes, _) = ctx.get(t, "/dtako/print-docs/600/daily").await;
+    assert_eq!((status, bytes), (StatusCode::OK, intact));
+    ctx.finish().await;
+}
+
+/// startxref の値を `at` に差し替える (xref stream を指す PDF の作り物)。
+fn point_startxref(mut pdf: Vec<u8>, at: usize) -> Vec<u8> {
+    let sx = pdf.windows(10).rposition(|w| w == b"startxref\n").unwrap();
+    pdf.truncate(sx);
+    pdf.extend_from_slice(format!("startxref\n{at}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+/// 直さない: 正常な PDF と、直せない PDF (伸長がエラー・`/Length` が間接参照か無い・`endstream` が無い・`stream` の後に改行が無い・
+/// `/Length` が PDF の外まで・xref stream・`/Prev` がある・`/Size` を超える番号・`obj` の前が `N G` でない) は入力のバイト列のまま置く。
+#[tokio::test(flavor = "multi_thread")]
+async fn post_keeps_pdfs_it_should_not_repair_byte_for_byte() {
+    let ctx = Ctx::start().await;
+    let t = Uuid::new_v4();
+    let raw = b"BT ET\n".repeat(50);
+    let cut = zlib_truncated(&raw);
+    let with = |dict: &str, eol: &str, data: &[u8], size: usize, extra: &str| {
+        let mut objects = catalog();
+        objects.push((3, stream_obj(dict, eol, data)));
+        classic_pdf(&objects, size, extra)
+    };
+    let cut_dict = format!("/Length {} /Filter /FlateDecode", cut.len());
+    let truncated = with(&cut_dict, "\n", &cut, 4, "");
+    let full = zlib_full(&raw);
+    let corrupt = [&[0x78, 0x9c][..], &[0xff; 16]].concat();
+    let no_endstream = {
+        let mut objects = catalog();
+        let head = format!("<< {cut_dict} >>\nstream\n");
+        objects.push((3, [head.as_bytes(), &cut, b"\nend"].concat()));
+        classic_pdf(&objects, 4, "")
+    };
+    // trailer の /Size だけを 3 にする (object 3 が /Size を超える。組み立ては /Size 4 で行う)
+    let mut size_too_small = truncated.clone();
+    let at = find(&size_too_small, b"/Size 4").unwrap() + 6;
+    size_too_small[at] = b'3';
+    let first_obj = find(&truncated, b"1 0 obj").unwrap();
+    let mut commented = truncated.clone();
+    commented.splice(9..9, b"%objects\n".iter().copied());
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        (
+            "intact",
+            with(
+                &format!("/Length {} /Filter /FlateDecode", full.len()),
+                "\r\n",
+                &full,
+                4,
+                "",
+            ),
+        ),
+        ("no streams", classic_pdf(&catalog(), 3, "")),
+        (
+            "corrupt",
+            with(
+                &format!("/Length {} /Filter /FlateDecode", corrupt.len()),
+                "\n",
+                &corrupt,
+                4,
+                "",
+            ),
+        ),
+        (
+            "indirect length",
+            with("/Length 9 0 R /Filter /FlateDecode", "\n", &cut, 4, ""),
+        ),
+        ("no length", with("/Filter /FlateDecode", "\n", &cut, 4, "")),
+        ("no endstream", no_endstream),
+        ("no eol", with(&cut_dict, " ", &cut, 4, "")),
+        (
+            "length past the end",
+            with("/Length 99999 /Filter /FlateDecode", "\n", &cut, 4, ""),
+        ),
+        ("xref stream", point_startxref(truncated.clone(), first_obj)),
+        ("prev", with(&cut_dict, "\n", &cut, 4, " /Prev 9")),
+        ("size too small", size_too_small),
+        ("bad header", commented),
+    ];
+    for (i, (name, input)) in cases.into_iter().enumerate() {
+        let unko_no = format!("{}", 100 + i);
+        let (status, _) = ctx.post(t, &body(&unko_no, "daily", NOW, &input)).await;
+        assert_eq!(status, StatusCode::OK, "{name}");
+        let (stored, _) = ctx
+            .store
+            .object(&key(t, "2026-12-21", &unko_no, "daily"))
+            .unwrap();
+        assert!(stored == input, "{name}");
+    }
+    // 対照: 同じ作りで直せる形なら直る
+    let (status, _) = ctx.post(t, &body("999", "daily", NOW, &truncated)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (stored, _) = ctx
+        .store
+        .object(&key(t, "2026-12-21", "999", "daily"))
+        .unwrap();
+    assert_ne!(stored, truncated);
+    ctx.finish().await;
+}
+
+/// 伸長後の大きさの上限: 1 stream の上限・全体の合計の上限のどちらかを超えたら直さない (ちょうどなら直す)。
+#[test]
+fn repair_respects_inflated_size_limits() {
+    let raw = vec![b'x'; 100];
+    let cut = zlib_truncated(&raw);
+    let dict = format!("/Length {} /Filter /FlateDecode", cut.len());
+    let mut objects = catalog();
+    objects.push((3, stream_obj(&dict, "\n", &cut)));
+    objects.push((4, stream_obj(&dict, "\n", &cut)));
+    let input = classic_pdf(&objects, 5, "");
+    let repaired = |per_stream: usize, total: usize| {
+        repair_with_limits(input.clone(), per_stream, total) != input
+    };
+    assert!(!repaired(99, 1000));
+    assert!(repaired(100, 1000));
+    assert!(!repaired(100, 199));
+    assert!(repaired(100, 200));
+    assert_eq!(
+        repair_truncated_flate(input.clone()),
+        repair_with_limits(input, 100, 200)
+    );
 }

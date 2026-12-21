@@ -1,11 +1,13 @@
 //! 日報・ETC利用明細書の PDF の置き場と口 (Refs ippoan/alc-app#1191)。DB は使わず、保存先 (R2) だけに置く。
 //!
 //! - `POST /dtako/print-docs` (JSON) → 運行 1 件 × 種類 1 つの PDF を置く。dtako-scraper-relay の定時実行が theearth から取り、
-//!   auth-worker の RPC で送ってくる。同じ key は上書き
+//!   auth-worker の RPC で送ってくる。同じ key は上書き。置く前に [`crate::pdf_flate::repair_truncated_flate`] で終端の欠けた
+//!   FlateDecode stream を直す
 //! - `GET /dtako/print-docs/recent?minutes=N` → 直近 N 分 (既定 60、1〜10080 = 7 日) に読み取った運行を、運行NO ごとに種類を束ねて返す
 //!   (読取日時の新しい順)。窓の始まり (今 − N 分) の JST の日付から今日までの各日の prefix (7 日なら最大 8 日分) を、
 //!   customMetadata 付きで今日から順に LIST するだけで、object を 1 件ずつ読まない
-//! - `GET /dtako/print-docs/{unko_no}/{kind}` → PDF をそのまま返す (今日から 7 日前までの prefix を順に探す。無ければ 404)
+//! - `GET /dtako/print-docs/{unko_no}/{kind}` → PDF を返す (今日から 7 日前までの prefix を順に探す。無ければ 404)。
+//!   返す前にも終端の欠けた FlateDecode stream を直す (取り込み口で直す前に置いた PDF のため。正常な PDF はバイト列のまま)
 //!
 //! key は `print-docs/{tenant_id}/{YYYY-MM-DD (読取日 JST)}/{unko_no}/{kind}.pdf`、付随の値は R2 の customMetadata
 //! (`read_at`・`vehicle_cd`・`vehicle_name`・`registration_number`・`branch_cd`)。保存期間 (7 日) は R2 の lifecycle が持ち、
@@ -174,6 +176,8 @@ fn validate(body: PrintDocCreate) -> Result<(String, Valid), &'static str> {
     if !pdf.starts_with(b"%PDF") {
         return Err("pdf_base64");
     }
+    // 終端の欠けた FlateDecode stream を直してから置く (上限の検査は直す前のバイト列で済ませてある)
+    let pdf = crate::pdf_flate::repair_truncated_flate(pdf);
     let mut metadata = BTreeMap::new();
     let read_at_text = read_at.to_rfc3339_opts(SecondsFormat::AutoSi, false);
     metadata.insert("read_at".to_owned(), read_at_text);
@@ -321,6 +325,8 @@ async fn one(
                 (CONTENT_TYPE, "application/pdf"),
                 (CACHE_CONTROL, "no-store"),
             ];
+            // 取り込み口より前に置いた PDF も、刷るときには直った形で出す (正常な PDF はバイト列のまま)
+            let bytes = crate::pdf_flate::repair_truncated_flate(bytes);
             return Ok((headers, bytes).into_response());
         }
     }

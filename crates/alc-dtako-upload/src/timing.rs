@@ -6,7 +6,8 @@
 //! Workers の時計は I/O をまたがないと進まないので、I/O を含まない段 (zip の展開と parse など) は 0 に見え、
 //! その時間は次の I/O を含む段に乗る。
 
-/// 今の時刻 (ミリ秒)。差だけを使う。
+/// 今の時刻 (ミリ秒)。段の所要は差だけを使う。worker の実装は Unix エポックからのミリ秒で、
+/// 印刷の PDF の口 (`crate::print_docs`) はそれを壁時計として読む (今日の日付・直近 N 分)。
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }

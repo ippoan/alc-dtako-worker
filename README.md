@@ -4,9 +4,9 @@
 rust-alc-api を Cloudflare Workers へ段階移行する 2 本目 (Refs ippoan/rust-alc-api#725) で、型は 1 本目の
 ippoan/alc-vein-worker に合わせている。
 
-口は 50 本 (どれも `/api` 付きでも受ける。下の一覧のほかは「画面向けの読み取り」以降の節): **`POST /upload`** (zip の取り込み)・**`POST /internal/rerun/{upload_id}`** (やり直し)・**`POST /split-csv/{upload_id}`** (アップロード 1 件の分割)・
+口は 53 本 (どれも `/api` 付きでも受ける。下の一覧のほかは「画面向けの読み取り」以降の節): **`POST /upload`** (zip の取り込み)・**`POST /internal/rerun/{upload_id}`** (やり直し)・**`POST /split-csv/{upload_id}`** (アップロード 1 件の分割)・
 **`POST /split-csv-all`** (一括分割)・**`POST /recalculate`** (月の全員の再計算)・**`POST /recalculate-driver`** (乗務員 1 人の再計算)・
-**`POST /recalculate-drivers`** (乗務員の一括の再計算)・**`POST /recalculate-pending`** (日別の要再計算の印の付いた 乗務員 × 月 の再計算) と、履歴の読み取りの **`GET /uploads`**・**`GET /internal/pending`**・**`GET /internal/download/{upload_id}`**、機械の取り込みの **`POST /dtako-logs/bulk`**・**`POST /dvr/notifications`**・**`POST /dvr/files/{id}`** (W5a。下の「機械の取り込み」) とその読み返しの **`GET /dvr/file`**、勤怠向けの読み取りの **`GET /dtako/events`**・**`GET /dtako/events/etags`** (W5b。下の「勤怠向けの読み取り」)。それ以外の path は、
+**`POST /recalculate-drivers`** (乗務員の一括の再計算)・**`POST /recalculate-pending`** (日別の要再計算の印の付いた 乗務員 × 月 の再計算) と、履歴の読み取りの **`GET /uploads`**・**`GET /internal/pending`**・**`GET /internal/download/{upload_id}`**、機械の取り込みの **`POST /dtako-logs/bulk`**・**`POST /dvr/notifications`**・**`POST /dvr/files/{id}`** (W5a。下の「機械の取り込み」) とその読み返しの **`GET /dvr/file`**、勤怠向けの読み取りの **`GET /dtako/events`**・**`GET /dtako/events/etags`** (W5b。下の「勤怠向けの読み取り」)、日報・ETC利用明細書の PDF の置き場の **`POST /dtako/print-docs`**・**`GET /dtako/print-docs/recent`**・**`GET /dtako/print-docs/{unko_no}/{kind}`** (下の「日報・ETC利用明細書の PDF」)。それ以外の path は、
 tenant ヘッダー無しが 401・有りが 404 (どのリクエストも、その前に DB へ繋ぐので、繋げなければ 503 / 500)。
 アップロード (`/upload`)・分割の 2 口・やり直しの口・履歴の読み取りの 3 口・印の再計算の口 (`/api/recalculate-pending`。ippoan/auth-worker#617) は、
 auth-worker の振り分けから呼ばれる。再計算の 3 口は、まだ振り分けに無い (呼ばれない)。
@@ -385,7 +385,7 @@ backend (ippoan/rust-alc-api) の `POST /api/split-csv/{upload_id}` と同じ仕
 テストで通すときは偽の保存先を差す。**R2 を包む実装は直下の worker の `src/r2.rs`** (`worker::Bucket` と `worker::Delay` を `worker::send` の
 `SendWrapper`・`SendFuture` で包む。wasm 専用で、CI のテストと coverage の gate の外)。
 
-- `trait ObjectStore`: `get(key)` → `Option<Vec<u8>>` (object が無ければ `None`) / `put(key, bytes, content_type)`。
+- `trait ObjectStore`: `get(key)` → `Option<Vec<u8>>` (object が無ければ `None`) / `put(key, bytes, content_type)` / `list(prefix)` / `put_with_metadata(key, bytes, content_type, metadata)`・`list_with_metadata(prefix)` (R2 の customMetadata 付き。印刷の PDF の口が使う)。
   `trait Sleeper`: `sleep_ms(ms)` (worker では `worker::Delay`)。どちらも `Send + Sync` で、返す future も `Send` (axum の state と handler が要求する。Workers の R2 の値と future は `Send` でないので、実装する側が包む)。
 - `StoreError` が持つのは段の名前 (コードに書いた固定の語) だけ。key・bucket 名・ランタイムの生のエラー文を載せない。
 - `put_all_with_retry(store, sleeper, items)`: **失敗した PUT だけ**を最大 3 回 (`PUT_RETRY_ATTEMPTS`) までやり直す (成功済みは再送しない)。
@@ -623,3 +623,18 @@ rust-alc-api から移した 2 口 (Refs ippoan/rust-alc-api#680)。呼び手は
 | `POST /dtako/y-time-rows` | 勤怠の勤務の列 (始業・終業 + 実働でない区間) から同じ行を返す計算だけの口 (DB も保存先も読まない)。検証の破れ・読めない body は 400。body の上限は 20MB |
 
 rust との違いは 2 つ: 保存先の同時の読みが 6 (rust は 16)・読めない運行の warning の括弧の中が固定の語 (`storage error: not found` など)。
+
+## 日報・ETC利用明細書の PDF (Refs ippoan/alc-app#1191)
+
+通常点呼の画面で、直近に読み取った運行の日報と ETC利用明細書を印刷するための置き場。**DB は使わず、保存先 (binding `DTAKO_R2`) だけ**。
+実装は `crates/alc-dtako-upload/src/print_docs.rs`、テストは `tests/print_docs_flow.rs` (5 本。口から偽の保存先まで)。
+
+| 口 | 呼び手 | 中身 |
+|---|---|---|
+| `POST /dtako/print-docs` | dtako-scraper-relay の定時実行 (auth-worker の RPC `forwardAlcTenantData`) | JSON `{unko_no, kind, read_at, vehicle_cd, vehicle_name, registration_number, branch_cd, pdf_base64}` を検査し (運行NO は数字 32 桁まで・`kind` は `daily`/`etc`・`read_at` は RFC 3339・付随の値は 64 文字まで・PDF は base64 で先頭が `%PDF`、デコード後 20MB まで)、`print-docs/{tenant}/{YYYY-MM-DD (読取日 JST)}/{unko_no}/{kind}.pdf` に置く。付随の値は customMetadata (`read_at` は JST の RFC 3339 に揃える。登録番号の空文字と null は入れない)。同じ key は上書き。応答 `{"ok": true}`。検査に落ちたら 400 `{"error":"bad_request","reason":<欄の固定の語>}` |
+| `GET /dtako/print-docs/recent?minutes=N` | 画面 (alc-app の点呼) | N は 1〜1440 (既定 60)。JST の今日と昨日の prefix を customMetadata 付きで LIST するだけで (object は読まない)、`read_at` が今から N 分以内のものを運行NO ごとに束ねて `{docs: [{unko_no, read_at, vehicle_cd, vehicle_name, registration_number, branch_cd, kinds}]}` (読取日時の新しい順。付随の値は運行のうち最も新しい読取のもの、`kinds` は `daily`・`etc` の順) |
+| `GET /dtako/print-docs/{unko_no}/{kind}` | 画面 | 今日 (JST) から 7 日前までの prefix を新しい日から探し、最初に見つかった PDF を `application/pdf` で返す。無ければ 404 |
+
+保存期間 (7 日) は R2 の lifecycle (prefix `print-docs/`) が持ち、コードからは消さない。保存先の失敗は 500 `{"error":"internal_error"}`、
+ログは `print-docs <put|list|read> failed: object store error (<段>)` だけ (key・運行NO・テナント ID・入力の値を出さない)。
+今の時刻は口の State の時計 (`timing::Clock`。worker ではエポックからのミリ秒) から取る。

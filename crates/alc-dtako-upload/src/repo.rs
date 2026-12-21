@@ -572,11 +572,11 @@ pub mod sql {
 
     /// 運行の一覧のページ (読取日の新しい順・運行NO の順)。$1〜$5 は [`COUNT_OPERATIONS`] と同じ / $6 件数 / $7 飛ばす件数 →
     /// id, unko_no, crew_role, reading_date, operation_date, driver_name, vehicle_name, vehicle_cd, total_distance,
-    /// safety_score, economy_score, total_score, has_kudgivt。
+    /// safety_score, economy_score, total_score, has_kudgivt, driver_id, departure_at, return_at。
     pub const LIST_OPERATIONS: &str = r#"SELECT o.id, o.unko_no, o.crew_role, o.reading_date, o.operation_date,
                       d.name AS driver_name, v.vehicle_name, v.vehicle_cd,
                       o.total_distance, o.safety_score, o.economy_score, o.total_score,
-                      o.has_kudgivt
+                      o.has_kudgivt, o.driver_id, o.departure_at, o.return_at
                FROM alc_api.dtako_operations o
                LEFT JOIN alc_api.employees d ON o.driver_id = d.id
                LEFT JOIN alc_api.dtako_vehicles v ON o.vehicle_id = v.id

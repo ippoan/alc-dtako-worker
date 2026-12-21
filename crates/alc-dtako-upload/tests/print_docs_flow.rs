@@ -911,6 +911,10 @@ async fn post_keeps_pdfs_it_should_not_repair_byte_for_byte() {
         objects.push((3, [head.as_bytes(), &cut, b"\nend"].concat()));
         classic_pdf(&objects, 4, "")
     };
+    // trailer の /Size だけを 3 にする (object 3 が /Size を超える。組み立ては /Size 4 で行う)
+    let mut size_too_small = truncated.clone();
+    let at = find(&size_too_small, b"/Size 4").unwrap() + 6;
+    size_too_small[at] = b'3';
     let first_obj = find(&truncated, b"1 0 obj").unwrap();
     let mut commented = truncated.clone();
     commented.splice(9..9, b"%objects\n".iter().copied());
@@ -949,7 +953,7 @@ async fn post_keeps_pdfs_it_should_not_repair_byte_for_byte() {
         ),
         ("xref stream", point_startxref(truncated.clone(), first_obj)),
         ("prev", with(&cut_dict, "\n", &cut, 4, " /Prev 9")),
-        ("size too small", with(&cut_dict, "\n", &cut, 3, "")),
+        ("size too small", size_too_small),
         ("bad header", commented),
     ];
     for (i, (name, input)) in cases.into_iter().enumerate() {

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alc_dtako_upload::split::{LogLevel, LogSink};
-use alc_dtako_upload::store::{ListedObject, ObjectStore, Sleeper, StoreError};
+use alc_dtako_upload::store::{ListedObject, ListedWithMetadata, ObjectStore, Sleeper, StoreError};
 use alc_dtako_upload::timing::Clock;
 use futures_util::future::BoxFuture;
 
@@ -37,6 +37,8 @@ pub struct FakeStore {
     list_fail_patterns: Mutex<Vec<(String, u32)>>,
     /// LIST が呼ばれた prefix (呼ばれた順)
     list_calls: Mutex<Vec<String>>,
+    /// key → customMetadata (`put_with_metadata` で置いたもの)
+    metadata: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
 /// 偽の保存先の ETag (中身から決まる値。R2 の ETag = 中身の MD5 の代わり)。
@@ -108,6 +110,25 @@ impl FakeStore {
     pub fn seed(&self, key: &str, bytes: Vec<u8>, content_type: &str) {
         let mut objects = self.objects.lock().unwrap();
         objects.insert(key.to_owned(), (bytes, content_type.to_owned()));
+    }
+
+    /// PUT を通さずに object を customMetadata 付きで置く (テストの準備用)。
+    pub fn seed_with_metadata(&self, key: &str, bytes: Vec<u8>, metadata: &[(&str, &str)]) {
+        self.seed(key, bytes, "application/pdf");
+        let metadata = metadata
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        self.metadata
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), metadata);
+    }
+
+    /// object の customMetadata (無ければ空)。
+    pub fn metadata(&self, key: &str) -> BTreeMap<String, String> {
+        let metadata = self.metadata.lock().unwrap();
+        metadata.get(key).cloned().unwrap_or_default()
     }
 
     pub fn put_calls(&self, key: &str) -> u32 {
@@ -227,6 +248,40 @@ impl ObjectStore for FakeStore {
                 .map(|(key, (bytes, _))| ListedObject {
                     key: key.clone(),
                     etag: Some(fake_etag(bytes)),
+                })
+                .collect();
+            Ok(listed)
+        })
+    }
+
+    fn put_with_metadata<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        content_type: &'a str,
+        metadata: BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            self.put(key, bytes, content_type).await?;
+            self.metadata
+                .lock()
+                .unwrap()
+                .insert(key.to_owned(), metadata);
+            Ok(())
+        })
+    }
+
+    fn list_with_metadata<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ListedWithMetadata>, StoreError>> {
+        Box::pin(async move {
+            let listed = self.list(prefix).await?;
+            let listed = listed
+                .into_iter()
+                .map(|object| ListedWithMetadata {
+                    metadata: self.metadata(&object.key),
+                    key: object.key,
                 })
                 .collect();
             Ok(listed)

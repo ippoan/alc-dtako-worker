@@ -27,6 +27,7 @@
 //! - Y時間 export (`GET /dtako/y-time-export`・`POST /dtako/y-time-rows`) は [`crate::ytime`] (W5c-2)
 //! - 拘束時間の帳票 (`GET /restraint-report`・`POST /restraint-report/compare-csv`) とその PDF は [`crate::restraint`] (W5c-3・W5c-4)
 //! - 車両のエラーの起票 (`/dtako/tickets*`) は [`crate::tickets`] (W5c-5)
+//! - 日報・ETC利用明細書の PDF の置き場 (`/dtako/print-docs*` の 3 口) は [`crate::print_docs`]
 //!
 //! 認可は `TenantId` の Extension だけを見る (直下の worker が `alc_core_wasm::require_tenant_header` の layer で入れる。
 //! 役割は auth-worker の許可表が決める)。DB は、テナントを設定した接続で、テナントでも絞って引く。
@@ -141,6 +142,7 @@ pub fn tenant_router_with(limits: IngestLimits) -> Router<DtakoState> {
         .merge(crate::restraint::router())
         .merge(crate::tickets::router())
         .merge(crate::logs_archive::router())
+        .merge(crate::print_docs::router())
 }
 
 type ApiError = (StatusCode, Json<Value>);

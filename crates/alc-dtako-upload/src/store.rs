@@ -8,6 +8,7 @@
 //! Workers の R2 の値と future は `Send` でないので、実装する側が `worker::send` の型で包む)。
 //! 待ちも [`Sleeper`] 越しで、この crate は `tokio::time` を使わない (wasm32 で動かないため)。
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use futures_util::future::BoxFuture;
@@ -56,6 +57,14 @@ pub struct ListedObject {
     pub etag: Option<String>,
 }
 
+/// LIST の 1 件で、object の customMetadata も持つもの ([`ObjectStore::list_with_metadata`])。
+/// 印刷の PDF の口 (`crate::print_docs`) が、object を 1 件ずつ読まずに絞り込むのに使う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedWithMetadata {
+    pub key: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
 /// 保存先 (key → bytes)。
 pub trait ObjectStore: Send + Sync {
     /// object を読む。無ければ `Ok(None)`。
@@ -71,6 +80,21 @@ pub trait ObjectStore: Send + Sync {
 
     /// `prefix` で始まる object を全部並べる (続きのページも辿る)。
     fn list<'a>(&'a self, prefix: &'a str) -> BoxFuture<'a, Result<Vec<ListedObject>, StoreError>>;
+
+    /// object を customMetadata 付きで書く (同じ key は上書き。metadata も置き換わる)。
+    fn put_with_metadata<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Vec<u8>,
+        content_type: &'a str,
+        metadata: BTreeMap<String, String>,
+    ) -> BoxFuture<'a, Result<(), StoreError>>;
+
+    /// `prefix` で始まる object を、customMetadata 付きで全部並べる (続きのページも辿る)。
+    fn list_with_metadata<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, Result<Vec<ListedWithMetadata>, StoreError>>;
 }
 
 /// 待ち (worker では `worker::Delay`、テストでは待たずに値を記録する偽物)。

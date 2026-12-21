@@ -1986,6 +1986,9 @@ pub struct OperationListRow {
     pub economy_score: Option<f64>,
     pub total_score: Option<f64>,
     pub has_kudgivt: bool,
+    pub driver_id: Option<Uuid>,
+    pub departure_at: Option<DateTime<Utc>>,
+    pub return_at: Option<DateTime<Utc>>,
 }
 
 impl TxOutput for OperationListRow {}
@@ -2353,6 +2356,9 @@ pub async fn list_operations(
                 economy_score: r.get(10),
                 total_score: r.get(11),
                 has_kudgivt: r.get(12),
+                driver_id: r.get(13),
+                departure_at: r.get(14),
+                return_at: r.get(15),
             };
             Ok((total, rows.into_iter().map(row).collect()))
         })

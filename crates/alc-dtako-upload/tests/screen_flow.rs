@@ -383,6 +383,17 @@ async fn operations_list_calendar_get_and_delete() {
     assert_eq!(first_with_vehicle["economy_score"], Value::Null);
     assert_eq!(first_with_vehicle["has_kudgivt"], true);
     assert_eq!(first_with_vehicle["operation_date"], "2026-03-01");
+    // 乗務員 (employees.id) と出発・帰着 (UTC のまま。入れていない列は null)
+    assert_eq!(first_with_vehicle["driver_id"], json!(d1));
+    assert_eq!(first_with_vehicle["departure_at"], "2026-02-28T23:00:00Z");
+    assert_eq!(first_with_vehicle["return_at"], Value::Null);
+    let no_driver = &list["operations"][0];
+    assert_eq!(no_driver["driver_id"], Value::Null);
+    assert_eq!(no_driver["departure_at"], Value::Null);
+    assert_eq!(no_driver["return_at"], Value::Null);
+    let no_departure = &list["operations"][3];
+    assert_eq!(no_departure["driver_id"], json!(d1));
+    assert_eq!(no_departure["departure_at"], Value::Null);
     // 絞り込み (内部用の口も同じ)
     let q = "?date_from=2026-03-01&date_to=2026-03-01&driver_cd=D1&vehicle_cd=V1&per_page=1&page=2";
     for base in ["/operations", "/internal/operations"] {

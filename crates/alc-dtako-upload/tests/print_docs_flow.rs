@@ -283,7 +283,7 @@ fn seed(ctx: &Ctx, key: &str, meta: &[(&'static str, String)]) {
     ctx.store.seed_with_metadata(key, pdf(b"seed"), &meta);
 }
 
-/// 直近 N 分: JST の今日と昨日の prefix を LIST するだけで (object は読まない)、運行NO ごとに種類を束ね、
+/// 直近 N 分: 窓の始まりの JST の日付から今日までの prefix を LIST するだけで (object は読まない)、運行NO ごとに種類を束ね、
 /// 読取日時の新しい順に返す。付随の値は運行のうち最も新しい読取のもの。形の違う key・metadata は飛ばす。
 #[tokio::test(flavor = "multi_thread")]
 async fn recent_groups_by_unko_no_newest_first() {
@@ -367,14 +367,21 @@ async fn recent_groups_by_unko_no_newest_first() {
         doc("100", "2026-12-21T09:40:00+09:00", "新", &["daily", "etc"]),
     ]});
     assert_eq!(res, expected);
-    let prefixes = vec![prefix.clone(), format!("print-docs/{t}/{yesterday}/")];
-    assert_eq!(ctx.store.list_calls(), prefixes);
+    // 既定の 60 分の窓 (09:00〜10:00 JST) は今日だけ
+    assert_eq!(ctx.store.list_calls(), vec![prefix.clone()]);
     assert!(ctx.store.get_calls_containing("print-docs/").is_empty());
 
     let (status, res) = ctx
         .get_json(t, "/dtako/print-docs/recent?minutes=1440")
         .await;
     assert_eq!(status, StatusCode::OK);
+    // 24 時間の窓 (昨日 10:00〜) は今日と昨日
+    let prefixes = vec![
+        prefix.clone(),
+        prefix.clone(),
+        format!("print-docs/{t}/{yesterday}/"),
+    ];
+    assert_eq!(ctx.store.list_calls(), prefixes);
     let mut e = doc("500", "2026-12-20T12:00:00+09:00", "E", &["etc"]);
     e["registration_number"] = Value::Null;
     let expected = json!({ "docs": [
@@ -392,12 +399,82 @@ async fn recent_groups_by_unko_no_newest_first() {
     ctx.finish().await;
 }
 
-/// 直近 N 分の検査 (1〜1440 の整数) と、保存先が並べられないときの 500。
+/// 48 時間の窓: 今日・昨日・一昨日の 3 日分の prefix を今日から順に LIST し、2 日前の読取が出る
+/// (24 時間の窓では出ない)。窓の始まりより前の読取と、窓の始まりの日より前の prefix は見ない。
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_48_hours_reaches_two_days_ago() {
+    let ctx = Ctx::start().await;
+    let t = Uuid::new_v4();
+    let day = |d: &str| format!("print-docs/{t}/{d}/");
+
+    seed(
+        &ctx,
+        &key(t, "2026-12-21", "100", "daily"),
+        &meta("2026-12-21T09:00:00+09:00", "今日"),
+    );
+    // 2 日前 (12-19) の 12:00 = 46 時間前
+    seed(
+        &ctx,
+        &key(t, "2026-12-19", "200", "etc"),
+        &meta("2026-12-19T12:00:00+09:00", "一昨日"),
+    );
+    // 2 日前の 09:00 = 49 時間前 (窓の外)
+    seed(
+        &ctx,
+        &key(t, "2026-12-19", "300", "daily"),
+        &meta("2026-12-19T09:00:00+09:00", "窓の外"),
+    );
+    // 3 日前の prefix は LIST しない (metadata が窓の中でも出ない)
+    seed(
+        &ctx,
+        &key(t, "2026-12-18", "400", "daily"),
+        &meta("2026-12-21T09:59:00+09:00", "X"),
+    );
+
+    let doc = |unko_no: &str, read_at: &str, name: &str, kinds: &[&str]| {
+        json!({
+            "unko_no": unko_no,
+            "read_at": read_at,
+            "vehicle_cd": "1001",
+            "vehicle_name": name,
+            "registration_number": "品川 100 あ 12-34",
+            "branch_cd": "01",
+            "kinds": kinds,
+        })
+    };
+
+    let (status, res) = ctx
+        .get_json(t, "/dtako/print-docs/recent?minutes=1440")
+        .await;
+    let expected = json!({ "docs": [
+        doc("100", "2026-12-21T09:00:00+09:00", "今日", &["daily"]),
+    ]});
+    assert_eq!((status, res), (StatusCode::OK, expected));
+    let one_day = vec![day("2026-12-21"), day("2026-12-20")];
+    assert_eq!(ctx.store.list_calls(), one_day);
+
+    let (status, res) = ctx
+        .get_json(t, "/dtako/print-docs/recent?minutes=2880")
+        .await;
+    let expected = json!({ "docs": [
+        doc("100", "2026-12-21T09:00:00+09:00", "今日", &["daily"]),
+        doc("200", "2026-12-19T12:00:00+09:00", "一昨日", &["etc"]),
+    ]});
+    assert_eq!((status, res), (StatusCode::OK, expected));
+    let mut calls = one_day.clone();
+    calls.extend([day("2026-12-21"), day("2026-12-20"), day("2026-12-19")]);
+    assert_eq!(ctx.store.list_calls(), calls);
+    assert!(ctx.store.get_calls_containing("print-docs/").is_empty());
+    assert!(ctx.logs.all().is_empty());
+    ctx.finish().await;
+}
+
+/// 直近 N 分の検査 (1〜2880 の整数) と、保存先が並べられないときの 500。
 #[tokio::test(flavor = "multi_thread")]
 async fn recent_rejects_bad_minutes_and_reports_list_failure() {
     let ctx = Ctx::start().await;
     let t = Uuid::new_v4();
-    for q in ["minutes=0", "minutes=1441", "minutes=abc", "minutes=-5"] {
+    for q in ["minutes=0", "minutes=2881", "minutes=abc", "minutes=-5"] {
         let path = format!("/dtako/print-docs/recent?{q}");
         let (status, res) = ctx.get_json(t, &path).await;
         assert_eq!(

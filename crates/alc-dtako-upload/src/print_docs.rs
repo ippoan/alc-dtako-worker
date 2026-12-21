@@ -2,8 +2,9 @@
 //!
 //! - `POST /dtako/print-docs` (JSON) → 運行 1 件 × 種類 1 つの PDF を置く。dtako-scraper-relay の定時実行が theearth から取り、
 //!   auth-worker の RPC で送ってくる。同じ key は上書き
-//! - `GET /dtako/print-docs/recent?minutes=N` → 直近 N 分 (既定 60、1〜1440) に読み取った運行を、運行NO ごとに種類を束ねて返す
-//!   (読取日時の新しい順)。JST の今日と昨日の prefix を customMetadata 付きで LIST するだけで、object を 1 件ずつ読まない
+//! - `GET /dtako/print-docs/recent?minutes=N` → 直近 N 分 (既定 60、1〜2880 = 48 時間) に読み取った運行を、運行NO ごとに種類を束ねて返す
+//!   (読取日時の新しい順)。窓の始まり (今 − N 分) の JST の日付から今日までの各日の prefix (48 時間なら最大 3 日分) を、
+//!   customMetadata 付きで今日から順に LIST するだけで、object を 1 件ずつ読まない
 //! - `GET /dtako/print-docs/{unko_no}/{kind}` → PDF をそのまま返す (今日から 7 日前までの prefix を順に探す。無ければ 404)
 //!
 //! key は `print-docs/{tenant_id}/{YYYY-MM-DD (読取日 JST)}/{unko_no}/{kind}.pdf`、付随の値は R2 の customMetadata
@@ -54,7 +55,7 @@ pub const MAX_TEXT_FIELD_LEN: usize = 64;
 
 /// 直近 N 分の既定と上限。
 pub const DEFAULT_RECENT_MINUTES: i64 = 60;
-pub const MAX_RECENT_MINUTES: i64 = 1440;
+pub const MAX_RECENT_MINUTES: i64 = 2880;
 
 /// PDF を探しに行く日数 (今日 + 遡る 7 日)。
 pub const LOOKBACK_DAYS: u64 = 7;
@@ -260,10 +261,13 @@ async fn recent(
     }
     let now = now(&state);
     let cutoff = now - chrono::Duration::minutes(minutes);
-    let today = today_jst(&state);
+    let today = now.with_timezone(&jst()).date_naive();
     // 運行NO → (いちばん新しい読取日時, 1 件)
     let mut docs: BTreeMap<String, (DateTime<FixedOffset>, RecentDoc)> = BTreeMap::new();
-    for date in [today, today - Days::new(1)] {
+    // 窓の始まりの JST の日付から今日までの各日 (今日から古い日へ)
+    let first = cutoff.with_timezone(&jst()).date_naive();
+    let mut date = today;
+    while date >= first {
         let prefix = day_prefix(tenant_id, date);
         let listed = state.store.list_with_metadata(&prefix).await;
         let listed = listed.map_err(|e| internal_error(&state, "list", e))?;
@@ -285,6 +289,7 @@ async fn recent(
                 *merged = RecentDoc { kinds, ..doc };
             }
         }
+        date = date - Days::new(1);
     }
     let mut docs: Vec<(DateTime<FixedOffset>, RecentDoc)> = docs.into_values().collect();
     docs.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.unko_no.cmp(&y.unko_no)));

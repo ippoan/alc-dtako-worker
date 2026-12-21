@@ -469,12 +469,94 @@ async fn recent_48_hours_reaches_two_days_ago() {
     ctx.finish().await;
 }
 
-/// 直近 N 分の検査 (1〜2880 の整数) と、保存先が並べられないときの 500。
+/// 7 日の窓 (テスト印刷用): 今日から 7 日前までの 8 日分の prefix を今日から順に LIST し、6 日前の読取が出る
+/// (48 時間の窓では出ない)。窓の始まり (7 日前の同時刻) より前の読取と、8 日前の prefix は見ない。
+#[tokio::test(flavor = "multi_thread")]
+async fn recent_7_days_reaches_six_days_ago() {
+    let ctx = Ctx::start().await;
+    let t = Uuid::new_v4();
+    let day = |d: &str| format!("print-docs/{t}/{d}/");
+
+    seed(
+        &ctx,
+        &key(t, "2026-12-21", "100", "daily"),
+        &meta("2026-12-21T09:00:00+09:00", "今日"),
+    );
+    // 6 日前 (12-15) の 12:00 = 142 時間前
+    seed(
+        &ctx,
+        &key(t, "2026-12-15", "200", "etc"),
+        &meta("2026-12-15T12:00:00+09:00", "6 日前"),
+    );
+    // 7 日前 (12-14) の 09:00 = 169 時間前 (窓の外)
+    seed(
+        &ctx,
+        &key(t, "2026-12-14", "300", "daily"),
+        &meta("2026-12-14T09:00:00+09:00", "窓の外"),
+    );
+    // 8 日前の prefix は LIST しない (metadata が窓の中でも出ない)
+    seed(
+        &ctx,
+        &key(t, "2026-12-13", "400", "daily"),
+        &meta("2026-12-21T09:59:00+09:00", "X"),
+    );
+
+    let doc = |unko_no: &str, read_at: &str, name: &str, kinds: &[&str]| {
+        json!({
+            "unko_no": unko_no,
+            "read_at": read_at,
+            "vehicle_cd": "1001",
+            "vehicle_name": name,
+            "registration_number": "品川 100 あ 12-34",
+            "branch_cd": "01",
+            "kinds": kinds,
+        })
+    };
+
+    let (status, res) = ctx
+        .get_json(t, "/dtako/print-docs/recent?minutes=2880")
+        .await;
+    let expected = json!({ "docs": [
+        doc("100", "2026-12-21T09:00:00+09:00", "今日", &["daily"]),
+    ]});
+    assert_eq!((status, res), (StatusCode::OK, expected));
+    let two_days = vec![day("2026-12-21"), day("2026-12-20"), day("2026-12-19")];
+    assert_eq!(ctx.store.list_calls(), two_days);
+
+    let (status, res) = ctx
+        .get_json(t, "/dtako/print-docs/recent?minutes=10080")
+        .await;
+    let expected = json!({ "docs": [
+        doc("100", "2026-12-21T09:00:00+09:00", "今日", &["daily"]),
+        doc("200", "2026-12-15T12:00:00+09:00", "6 日前", &["etc"]),
+    ]});
+    assert_eq!((status, res), (StatusCode::OK, expected));
+    let mut calls = two_days.clone();
+    calls.extend(
+        [
+            "2026-12-21",
+            "2026-12-20",
+            "2026-12-19",
+            "2026-12-18",
+            "2026-12-17",
+            "2026-12-16",
+            "2026-12-15",
+            "2026-12-14",
+        ]
+        .map(day),
+    );
+    assert_eq!(ctx.store.list_calls(), calls);
+    assert!(ctx.store.get_calls_containing("print-docs/").is_empty());
+    assert!(ctx.logs.all().is_empty());
+    ctx.finish().await;
+}
+
+/// 直近 N 分の検査 (1〜10080 の整数) と、保存先が並べられないときの 500。
 #[tokio::test(flavor = "multi_thread")]
 async fn recent_rejects_bad_minutes_and_reports_list_failure() {
     let ctx = Ctx::start().await;
     let t = Uuid::new_v4();
-    for q in ["minutes=0", "minutes=2881", "minutes=abc", "minutes=-5"] {
+    for q in ["minutes=0", "minutes=10081", "minutes=abc", "minutes=-5"] {
         let path = format!("/dtako/print-docs/recent?{q}");
         let (status, res) = ctx.get_json(t, &path).await;
         assert_eq!(

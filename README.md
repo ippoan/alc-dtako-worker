@@ -627,12 +627,12 @@ rust との違いは 2 つ: 保存先の同時の読みが 6 (rust は 16)・読
 ## 日報・ETC利用明細書の PDF (Refs ippoan/alc-app#1191)
 
 通常点呼の画面で、直近に読み取った運行の日報と ETC利用明細書を印刷するための置き場。**DB は使わず、保存先 (binding `DTAKO_R2`) だけ**。
-実装は `crates/alc-dtako-upload/src/print_docs.rs`、テストは `tests/print_docs_flow.rs` (6 本。口から偽の保存先まで)。
+実装は `crates/alc-dtako-upload/src/print_docs.rs`、テストは `tests/print_docs_flow.rs` (7 本。口から偽の保存先まで)。
 
 | 口 | 呼び手 | 中身 |
 |---|---|---|
 | `POST /dtako/print-docs` | dtako-scraper-relay の定時実行 (auth-worker の RPC `forwardAlcTenantData`) | JSON `{unko_no, kind, read_at, vehicle_cd, vehicle_name, registration_number, branch_cd, pdf_base64}` を検査し (運行NO は数字 32 桁まで・`kind` は `daily`/`etc`・`read_at` は RFC 3339・付随の値は 64 文字まで・PDF は base64 で先頭が `%PDF`、デコード後 20MB まで)、`print-docs/{tenant}/{YYYY-MM-DD (読取日 JST)}/{unko_no}/{kind}.pdf` に置く。付随の値は customMetadata (`read_at` は JST の RFC 3339 に揃える。登録番号の空文字と null は入れない)。同じ key は上書き。応答 `{"ok": true}`。検査に落ちたら 400 `{"error":"bad_request","reason":<欄の固定の語>}` |
-| `GET /dtako/print-docs/recent?minutes=N` | 画面 (alc-app の点呼) | N は 1〜2880 (既定 60。最大 48 時間、範囲外は 400 `reason: minutes`)。窓の始まり (今 − N 分) の JST の日付から今日までの各日の prefix (48 時間なら最大 3 日分) を、今日から順に customMetadata 付きで LIST するだけで (object は読まない)、`read_at` が今から N 分以内のものを運行NO ごとに束ねて `{docs: [{unko_no, read_at, vehicle_cd, vehicle_name, registration_number, branch_cd, kinds}]}` (読取日時の新しい順。付随の値は運行のうち最も新しい読取のもの、`kinds` は `daily`・`etc` の順) |
+| `GET /dtako/print-docs/recent?minutes=N` | 画面 (alc-app の点呼) | N は 1〜10080 (既定 60。最大 7 日 (テスト印刷用)、範囲外は 400 `reason: minutes`)。窓の始まり (今 − N 分) の JST の日付から今日までの各日の prefix (7 日なら最大 8 日分) を、今日から順に customMetadata 付きで LIST するだけで (object は読まない)、`read_at` が今から N 分以内のものを運行NO ごとに束ねて `{docs: [{unko_no, read_at, vehicle_cd, vehicle_name, registration_number, branch_cd, kinds}]}` (読取日時の新しい順。付随の値は運行のうち最も新しい読取のもの、`kinds` は `daily`・`etc` の順) |
 | `GET /dtako/print-docs/{unko_no}/{kind}` | 画面 | 今日 (JST) から 7 日前までの prefix を新しい日から探し、最初に見つかった PDF を `application/pdf` で返す。無ければ 404 |
 
 保存期間 (7 日) は R2 の lifecycle (prefix `print-docs/`) が持ち、コードからは消さない。保存先の失敗は 500 `{"error":"internal_error"}`、

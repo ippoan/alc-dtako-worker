@@ -2,8 +2,8 @@
 //!
 //! - `POST /dtako/print-docs` (JSON) → 運行 1 件 × 種類 1 つの PDF を置く。dtako-scraper-relay の定時実行が theearth から取り、
 //!   auth-worker の RPC で送ってくる。同じ key は上書き
-//! - `GET /dtako/print-docs/recent?minutes=N` → 直近 N 分 (既定 60、1〜2880 = 48 時間) に読み取った運行を、運行NO ごとに種類を束ねて返す
-//!   (読取日時の新しい順)。窓の始まり (今 − N 分) の JST の日付から今日までの各日の prefix (48 時間なら最大 3 日分) を、
+//! - `GET /dtako/print-docs/recent?minutes=N` → 直近 N 分 (既定 60、1〜10080 = 7 日) に読み取った運行を、運行NO ごとに種類を束ねて返す
+//!   (読取日時の新しい順)。窓の始まり (今 − N 分) の JST の日付から今日までの各日の prefix (7 日なら最大 8 日分) を、
 //!   customMetadata 付きで今日から順に LIST するだけで、object を 1 件ずつ読まない
 //! - `GET /dtako/print-docs/{unko_no}/{kind}` → PDF をそのまま返す (今日から 7 日前までの prefix を順に探す。無ければ 404)
 //!
@@ -55,7 +55,7 @@ pub const MAX_TEXT_FIELD_LEN: usize = 64;
 
 /// 直近 N 分の既定と上限。
 pub const DEFAULT_RECENT_MINUTES: i64 = 60;
-pub const MAX_RECENT_MINUTES: i64 = 2880;
+pub const MAX_RECENT_MINUTES: i64 = 10080;
 
 /// PDF を探しに行く日数 (今日 + 遡る 7 日)。
 pub const LOOKBACK_DAYS: u64 = 7;

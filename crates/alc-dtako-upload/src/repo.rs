@@ -282,11 +282,10 @@ pub mod sql {
 
     // ---- 機械の取り込み (W5a、Refs ippoan/rust-alc-api#680) ----
 
-    /// 車両の現在地のログ (dtako-scraper-relay の `POST /dtako-logs/bulk`) の upsert。表は `dtakologs` (主キー
-    /// `(tenant_id, data_date_time, vehicle_cd)`)。**rust-alc-api の `PgDtakoLogsRepository::bulk_upsert` と同じ文**
-    /// (列ごとの配列を `UNNEST` する。$13 GPS の向きは FLOAT8[] で受けて INTEGER[] に cast する — 元の文のまま)。
-    /// $1 tenant_id / $2..$57 列ごとの配列 (並びと型は [`crate::pg::dtakologs_bulk_upsert`])。
-    pub const UPSERT_DTAKOLOGS: &str = r#"INSERT INTO alc_api.dtakologs (
+    // 下の 2 本に共通の INSERT … SELECT UNNEST の部分 (文字列の連結はコンパイル時の `concat!` だけ。実行時には組まない)。
+    macro_rules! insert_dtakologs_select {
+        () => {
+            r#"INSERT INTO alc_api.dtakologs (
                 tenant_id, data_date_time, vehicle_cd,
                 type, all_state_font_color_index, all_state_ryout_color,
                 branch_cd, branch_name, current_work_cd, data_filter_type,
@@ -323,7 +322,16 @@ pub mod sql {
                 UNNEST($44::TEXT[]), UNNEST($45::TEXT[]), UNNEST($46::TEXT[]), UNNEST($47::TEXT[]), UNNEST($48::TEXT[]),
                 UNNEST($49::TEXT[]), UNNEST($50::TEXT[]), UNNEST($51::TEXT[]), UNNEST($52::TEXT[]), UNNEST($53::TEXT[]),
                 UNNEST($54::TEXT[]), UNNEST($55::TEXT[]),
-                UNNEST($56::TEXT[]), UNNEST($57::TEXT[])
+                UNNEST($56::TEXT[]), UNNEST($57::TEXT[])"#
+        };
+    }
+    /// 車両の現在地のログ (dtako-scraper-relay の `POST /dtako-logs/bulk`) の upsert。表は `dtakologs` (主キー
+    /// `(tenant_id, data_date_time, vehicle_cd)`)。**rust-alc-api の `PgDtakoLogsRepository::bulk_upsert` と同じ文**
+    /// (列ごとの配列を `UNNEST` する。$13 GPS の向きは FLOAT8[] で受けて INTEGER[] に cast する — 元の文のまま)。
+    /// $1 tenant_id / $2..$57 列ごとの配列 (並びと型は [`crate::pg::dtakologs_bulk_upsert`])。
+    pub const UPSERT_DTAKOLOGS: &str = concat!(
+        insert_dtakologs_select!(),
+        r#"
             ON CONFLICT (tenant_id, data_date_time, vehicle_cd) DO UPDATE SET
                 type = EXCLUDED.type,
                 all_state_font_color_index = EXCLUDED.all_state_font_color_index,
@@ -378,7 +386,17 @@ pub mod sql {
                 vehicle_icon_color = EXCLUDED.vehicle_icon_color,
                 vehicle_icon_label_for_datetime = EXCLUDED.vehicle_icon_label_for_datetime,
                 vehicle_icon_label_for_driver = EXCLUDED.vehicle_icon_label_for_driver,
-                vehicle_icon_label_for_vehicle = EXCLUDED.vehicle_icon_label_for_vehicle"#;
+                vehicle_icon_label_for_vehicle = EXCLUDED.vehicle_icon_label_for_vehicle"#
+    );
+
+    /// [`UPSERT_DTAKOLOGS`] の「在れば何もしない」版 (`POST /dtako-logs/bulk?on_conflict=skip`。Refs ippoan/alc-app#1214)。
+    /// 動態の履歴から取り直した薄い行で、10 分 tick が入れた同じ時刻の濃い行を潰さないため、主キーが既に在る行は飛ばす
+    /// (影響行数 = 実際に入った行数)。INSERT … SELECT の部分と引数は [`UPSERT_DTAKOLOGS`] と同じ。
+    pub const INSERT_DTAKOLOGS_SKIP_EXISTING: &str = concat!(
+        insert_dtakologs_select!(),
+        r#"
+            ON CONFLICT (tenant_id, data_date_time, vehicle_cd) DO NOTHING"#
+    );
 
     /// DVR (ドライブレコーダー) の動画通知 1 件を起票する (自然キーが既に在れば何もしない)。表は `dvr_notifications`。
     /// $1 tenant_id / $2 serial_no / $3 file_name / $4 vehicle_cd / $5 vehicle_name / $6 driver_name / $7 event_type /

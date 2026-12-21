@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 use alc_core_wasm::TenantId;
 use alc_dtako_upload::dvr::{validate, DvrNotificationCreate, MAX_FILE_BYTES};
+use alc_dtako_upload::logs::OnConflict;
 use alc_dtako_upload::pg;
 use alc_dtako_upload::routes::{tenant_router, DtakoState};
 use alc_dtako_upload::split::LogLevel;
@@ -173,6 +174,7 @@ const LOG_COLS: &str = "SELECT data_date_time, vehicle_cd, type, all_state_ryout
 
 /// 一括 upsert: 新しい行は入れ、同じ主キーは上書きする。省いた列は既定値、日時の無い行は既定の日時で入る。
 /// 1 文の上限 (500 行) を超えても全部入る。空の配列は DB を引かずに 0 件。テナントの外の行は見えない。
+/// `on_conflict=skip` は既に在る行を変えずに無い行だけ入れ、件数は入った行だけ。`skip` 以外の値は 400 で何も書かない。
 #[tokio::test(flavor = "multi_thread")]
 async fn dtakologs_bulk_inserts_overwrites_and_keeps_defaults() {
     let ctx = Ctx::start().await;
@@ -224,6 +226,63 @@ async fn dtakologs_bulk_inserts_overwrites_and_keeps_defaults() {
         "省いた列は NULL で上書きする (rust と同じ)"
     );
 
+    // on_conflict=skip: 在る時刻 (09:00) は変えず、無い時刻 (09:10) だけ入る。件数は入った 1 行だけ
+    let existing = got;
+    assert_eq!(existing[0]["speed"], 10);
+    let thin = json!([
+        log_row(
+            Some("2026-10-26T09:00:00+09:00"),
+            101,
+            json!({ "Speed": 99.0, "DriverName": "THIN" })
+        ),
+        log_row(
+            Some("2026-10-26T09:10:00+09:00"),
+            101,
+            json!({ "Speed": 5.0, "DriverName": "THIN" })
+        ),
+    ]);
+    let (status, body) = ctx
+        .post_json(t, "/dtako-logs/bulk?on_conflict=skip", &thin)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let want = json!({ "success": true, "records_added": 1, "total_records": 2, "message": "Upserted 1 records" });
+    assert_eq!(json_of(&body), want);
+    let got = ctx.rows(t, LOG_COLS).await;
+    assert_eq!(
+        got,
+        vec![
+            existing[0].clone(),
+            json!({ "data_date_time": "2026-10-26T09:10:00+09:00", "vehicle_cd": 101, "type": "",
+                    "all_state_ryout_color": "Transparent", "branch_cd": 0, "gps_latitude": 0, "speed": 5,
+                    "driver_name": "THIN", "vehicle_icon_label_for_vehicle": null }),
+            existing[1].clone(),
+        ],
+        "在る行は 1 列も変わらない"
+    );
+    // 全部在れば 0 件
+    let (status, body) = ctx
+        .post_json(t, "/dtako-logs/bulk?on_conflict=skip", &thin)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(json_of(&body)["records_added"], 0);
+    assert_eq!(json_of(&body)["total_records"], 2);
+
+    // skip 以外の値は 400 (本文は空。何も書かない)
+    let before = ctx.rows(t, LOG_COLS).await;
+    for path in [
+        "/dtako-logs/bulk?on_conflict=xxx",
+        "/dtako-logs/bulk?on_conflict=",
+        "/dtako-logs/bulk?on_conflict=SKIP",
+    ] {
+        let (status, body) = ctx.post_json(t, path, &thin).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (StatusCode::BAD_REQUEST, ""),
+            "{path}"
+        );
+    }
+    assert_eq!(ctx.rows(t, LOG_COLS).await, before);
+
     // 1 文の上限を超える (500 + 1 行)
     let many: Vec<Value> = (0..501)
         .map(|i| {
@@ -253,7 +312,7 @@ async fn dtakologs_bulk_inserts_overwrites_and_keeps_defaults() {
     assert_eq!(json_of(&body), want);
     let zero = {
         let mut c = ctx.pg.inner.lock().await;
-        pg::dtakologs_bulk_upsert(&mut c, t, Vec::new())
+        pg::dtakologs_bulk_upsert(&mut c, t, Vec::new(), OnConflict::Overwrite)
             .await
             .unwrap()
     };

@@ -38,7 +38,7 @@ use tokio_postgres::types::Type;
 use uuid::Uuid;
 
 use crate::dvr::{DvrIngestResponse, DvrNotificationCreate, DvrPendingItem, MAX_FILE_ATTEMPTS};
-use crate::logs::{DtakologInput, CHUNK_SIZE, DEFAULT_DATA_DATE_TIME};
+use crate::logs::{DtakologInput, OnConflict, CHUNK_SIZE, DEFAULT_DATA_DATE_TIME};
 use crate::repo::sql;
 use crate::restraint::models::{
     DailyWorkHoursRow, DriverWithCd, OpTimesRow, ReportInputs, SegmentRow,
@@ -1159,21 +1159,27 @@ pub async fn apply_upload(
 
 // ---- 機械の取り込み (W5a、Refs ippoan/rust-alc-api#680) ----
 
-/// [`sql::UPSERT_DTAKOLOGS`] を [`CHUNK_SIZE`] 行ずつ流す (全部を 1 つの transaction で)。返すのは upsert で触れた行数の合計。
+/// [`sql::UPSERT_DTAKOLOGS`] (`on_conflict` が [`OnConflict::Skip`] なら [`sql::INSERT_DTAKOLOGS_SKIP_EXISTING`]) を
+/// [`CHUNK_SIZE`] 行ずつ流す (全部を 1 つの transaction で)。返すのは触れた行数の合計 (skip では飛ばした行を数えない)。
 /// `records` が空なら transaction を開かずに 0 を返す。配列の並びは文の `$2..$57` と同じ (生成した列の対応を変えない)。
 pub async fn dtakologs_bulk_upsert(
     pg: &mut PgClient,
     tenant_id: Uuid,
     records: Vec<DtakologInput>,
+    on_conflict: OnConflict,
 ) -> Result<u64, tokio_postgres::Error> {
     if records.is_empty() {
         return Ok(0);
     }
+    let statement = match on_conflict {
+        OnConflict::Overwrite => sql::UPSERT_DTAKOLOGS,
+        OnConflict::Skip => sql::INSERT_DTAKOLOGS_SKIP_EXISTING,
+    };
     pg.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let mut total = 0;
             for chunk in records.chunks(CHUNK_SIZE) {
-                total += upsert_dtakologs_chunk(tx, tenant_id, chunk).await?;
+                total += upsert_dtakologs_chunk(tx, statement, tenant_id, chunk).await?;
             }
             Ok(total)
         })
@@ -1183,6 +1189,7 @@ pub async fn dtakologs_bulk_upsert(
 
 async fn upsert_dtakologs_chunk(
     tx: &TenantTx<'_>,
+    statement: &'static str,
     tenant_id: Uuid,
     chunk: &[DtakologInput],
 ) -> Result<u64, tokio_postgres::Error> {
@@ -1434,7 +1441,7 @@ async fn upsert_dtakologs_chunk(
         (&c56, Type::TEXT_ARRAY),
         (&c57, Type::TEXT_ARRAY),
     ];
-    tx.execute_typed(sql::UPSERT_DTAKOLOGS, &params).await
+    tx.execute_typed(statement, &params).await
 }
 
 /// [`sql::INSERT_DVR_NOTIFICATION`] と [`sql::SELECT_DVR_RETRY`] を 1 件ずつ流す (全部を 1 つの transaction で)。

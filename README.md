@@ -4,7 +4,7 @@
 rust-alc-api を Cloudflare Workers へ段階移行する 2 本目 (Refs ippoan/rust-alc-api#725) で、型は 1 本目の
 ippoan/alc-vein-worker に合わせている。
 
-口は 53 本 (どれも `/api` 付きでも受ける。下の一覧のほかは「画面向けの読み取り」以降の節): **`POST /upload`** (zip の取り込み)・**`POST /internal/rerun/{upload_id}`** (やり直し)・**`POST /split-csv/{upload_id}`** (アップロード 1 件の分割)・
+口は 54 本 (どれも `/api` 付きでも受ける。下の一覧のほかは「画面向けの読み取り」以降の節): **`POST /upload`** (zip の取り込み)・**`POST /internal/rerun/{upload_id}`** (やり直し)・**`POST /split-csv/{upload_id}`** (アップロード 1 件の分割)・
 **`POST /split-csv-all`** (一括分割)・**`POST /recalculate`** (月の全員の再計算)・**`POST /recalculate-driver`** (乗務員 1 人の再計算)・
 **`POST /recalculate-drivers`** (乗務員の一括の再計算)・**`POST /recalculate-pending`** (日別の要再計算の印の付いた 乗務員 × 月 の再計算) と、履歴の読み取りの **`GET /uploads`**・**`GET /internal/pending`**・**`GET /internal/download/{upload_id}`**、機械の取り込みの **`POST /dtako-logs/bulk`**・**`POST /dvr/notifications`**・**`POST /dvr/files/{id}`** (W5a。下の「機械の取り込み」) とその読み返しの **`GET /dvr/file`**、勤怠向けの読み取りの **`GET /dtako/events`**・**`GET /dtako/events/etags`** (W5b。下の「勤怠向けの読み取り」)、日報・ETC利用明細書の PDF の置き場の **`POST /dtako/print-docs`**・**`GET /dtako/print-docs/recent`**・**`GET /dtako/print-docs/{unko_no}/{kind}`** (下の「日報・ETC利用明細書の PDF」)。それ以外の path は、
 tenant ヘッダー無しが 401・有りが 404 (どのリクエストも、その前に DB へ繋ぐので、繋げなければ 503 / 500)。
@@ -593,7 +593,7 @@ rust-alc-api から移した 2 口 (Refs ippoan/rust-alc-api#680)。呼び手は
 
 ## 画面向けの読み取りと分類の更新 (W5c-1)
 
-rust-alc-api から移した 20 口に、内部用の別名 1 口を足した 21 口 (Refs ippoan/rust-alc-api#680)。呼び手は nuxt-dtako-admin などの画面 (auth-worker の画面用の proxy) と RPC。`/internal/operations`・`/internal/operations/{unko_no}/csv/{csv_type}` は画面用の口と同じ handler で、auth-worker の内部用の proxy (dtako-scraper-relay など) から呼ばれる (Refs ohishi-exp/nuxt-dtako-admin#1287)。
+rust-alc-api から移した 20 口に、内部用の別名 1 口を足した 21 口と、`dtako-logs/added` (Refs ippoan/rust-alc-api#680)。呼び手は nuxt-dtako-admin などの画面 (auth-worker の画面用の proxy) と RPC。`/internal/operations`・`/internal/operations/{unko_no}/csv/{csv_type}` は画面用の口と同じ handler で、auth-worker の内部用の proxy (dtako-scraper-relay など) から呼ばれる (Refs ohishi-exp/nuxt-dtako-admin#1287)。
 **応答の形・既定値・上限・並び・失敗の status は rust-alc-api の同じ口 (`alc_dtako::dtako_*`) と同じ**。実装は `crates/alc-dtako-upload/src/screen.rs`。
 
 | 口 | 中身 |
@@ -609,6 +609,7 @@ rust-alc-api から移した 20 口に、内部用の別名 1 口を足した 21
 | `GET /event-classifications`・`PUT /event-classifications/{id}` | イベントの分類の一覧と更新 (値が違えば 400 と文、無ければ 404 `Not found`) |
 | `GET /scraper/history`・`POST /scraper/history` | スクレイプの履歴の一覧 (新しい順、既定 50 件)・記録 (204) |
 | `GET /dtako-logs/{current,current/select,by-date,by-date-range}` | 車両の現在地のログ (画面の形 = PascalCase)。`by-date-range` は保存先のアーカイブ (`archive/alc_api/dtakologs/_manifest.json` の日付ごとの gzip の JSON Lines) も読み、日時・車両で 1 行にまとめる |
+| `GET /dtako-logs/added?date=YYYY-MM-DD&since=&vehicle_cds=` | その日の、前に読んだ後に DB へ入った行だけ `{until, rows}` (`since` = 前の応答の `until`。無ければ `until` だけ)。10 分ごとの分も「動態を取り直す」で足した過去の点も、入った時刻で拾う。5 分手前から返すので重なりは画面が除く。アーカイブは読まない (Refs ippoan/alc-app#1214) |
 
 DB はテナントでも絞って引く (RLS と同じ行)。失敗の本文に DB のエラー文を載せない (rust の `scraper/history` は載せていた。本文は `internal server error`)、ログは `<段> failed: db (<SQLSTATE>)`。
 

@@ -920,6 +920,57 @@ async fn dtakologs_reads_db_and_archive() {
         .await;
     assert_eq!(at, json!([]));
 
+    // 足された分: `since` が無ければ時刻だけ、在ればその 5 分前より後に入った行だけ (点の時刻でなく、入った時刻で選ぶ)
+    let added = "/dtako-logs/added?date=2026-03-02";
+    let first = ctx.get_json(t, added).await;
+    let until = first["until"].as_i64().unwrap();
+    assert_eq!(first["rows"], json!([]));
+    let age =
+        "UPDATE dtakologs SET created_at = created_at - INTERVAL '1 hour' WHERE tenant_id = $1";
+    assert_eq!(ctx.exec(t, age).await, 3);
+    let late = log_sql(
+        2,
+        "2026-03-02T00:01:00+09:00",
+        20,
+        "TEST-AREA-B",
+        "Stop",
+        0.0,
+    );
+    assert_eq!(ctx.exec(t, &late).await, 1);
+    let got = ctx.get_json(t, &format!("{added}&since={until}")).await;
+    assert!(got["until"].as_i64().unwrap() >= until);
+    assert_eq!(got["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(got["rows"][0]["DataDateTime"], "2026-03-02T00:01:00+09:00");
+    for (cds, len) in [("1", 0), ("1,2", 1)] {
+        let path = format!("{added}&since={until}&vehicle_cds={cds}");
+        assert_eq!(
+            ctx.get_json(t, &path).await["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            len
+        );
+    }
+    let all = ctx.get_json(t, &format!("{added}&since=0")).await;
+    assert_eq!(all["rows"].as_array().unwrap().len(), 4);
+    let undo = "DELETE FROM dtakologs WHERE tenant_id = $1 AND data_date_time = '2026-03-02T00:01:00+09:00'";
+    assert_eq!(ctx.exec(t, undo).await, 1);
+    // ほかの日・ほかのテナントの行は出ず、日付でなければ 400
+    for day in ["2026-03-01", "2026-03-03"] {
+        let path = format!("/dtako-logs/added?date={day}&since=0");
+        assert_eq!(
+            ctx.get_json(t, &path).await,
+            json!({ "until": null, "rows": [] })
+        );
+    }
+    let foreign = ctx.get_json(other, &format!("{added}&since=0")).await;
+    assert_eq!(foreign["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(foreign["rows"][0]["VehicleCD"], 3);
+    let (status, _) = ctx
+        .call(t, Method::GET, "/dtako-logs/added?date=x", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
     // 範囲: 目録が無ければ DB だけ (古い順に並べ直す)
     let range = "/dtako-logs/by-date-range?start_date_time=2026-03-01T00:00:00%2B09:00&end_date_time=2026-03-02T23:59:59%2B09:00";
     let rows = ctx.get_json(t, range).await;
@@ -1142,6 +1193,13 @@ async fn db_failures_are_500_without_db_text() {
             "/dtako-logs/by-date-range?start_date_time=2026-03-01&end_date_time=2026-03-02".into(),
             None,
             "dtako-logs-by-date-range",
+            "",
+        ),
+        (
+            Method::GET,
+            "/dtako-logs/added?date=2026-03-01".into(),
+            None,
+            "dtako-logs-added",
             "",
         ),
     ];

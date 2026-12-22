@@ -9,6 +9,7 @@
 //! - `GET /event-classifications`・`PUT /event-classifications/{id}` → イベントの分類の一覧と更新
 //! - `GET /scraper/history`・`POST /scraper/history` → スクレイプの履歴の一覧と記録
 //! - `GET /dtako-logs/{current,current/select,by-date,by-date-range}` → 車両の現在地のログ (範囲は保存先の古いアーカイブも読む)
+//! - `GET /dtako-logs/added?date=&since=&vehicle_cds=` → その日の、前に読んだ後に入った行だけ (画面が手元の分に継ぎ足す。Refs ippoan/alc-app#1214)
 //!
 //! **応答の形・既定値・上限・失敗の status は rust-alc-api の同じ口と同じ** (送り手を変えずに振り分けを切り替えるため)。
 //! 違いは 2 つ: 失敗の本文に DB のエラー文を載せない (rust の `scraper/history` は載せていた)・DB はテナントでも絞って引く。
@@ -82,6 +83,7 @@ pub fn router() -> Router<DtakoState> {
         .route("/dtako-logs/current/select", get(dtakologs_select))
         .route("/dtako-logs/by-date", get(dtakologs_at))
         .route("/dtako-logs/by-date-range", get(dtakologs_range))
+        .route("/dtako-logs/added", get(dtakologs_added))
 }
 
 /// DB の失敗を 500 にし、段の名前と kind だけを `log` に出す。
@@ -832,4 +834,33 @@ async fn dtakologs_range(
     rows.sort_by(|a, b| a.data_date_time.cmp(&b.data_date_time));
     rows.dedup_by(|a, b| a.data_date_time == b.data_date_time && a.vehicle_cd == b.vehicle_cd);
     Ok(views(rows))
+}
+
+/// `GET /dtako-logs/added` の問い。`since` は前の応答の `until` (無ければ行は返さず `until` だけ)、車両CD は `,` 区切り。
+#[derive(Debug, Deserialize)]
+pub struct AddedQuery {
+    pub date: NaiveDate,
+    pub since: Option<i64>,
+    pub vehicle_cds: Option<String>,
+}
+
+/// `until` は次に `since` で渡す値 (最後に行が入った時刻のミリ秒。DB にその日の行が無ければ null — 古い日はアーカイブに移る)。
+#[derive(Debug, Serialize)]
+pub struct AddedLogs {
+    pub until: Option<i64>,
+    pub rows: Vec<DtakologView>,
+}
+
+async fn dtakologs_added(
+    State(state): State<DtakoState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Query(q): Query<AddedQuery>,
+) -> Result<Json<AddedLogs>, StatusCode> {
+    let vehicle_cds = parse_vehicle_cds(q.vehicle_cds.as_deref());
+    let mut client = state.pg.lock().await;
+    let (until, rows) = pg::dtakologs_added(&mut client, tenant_id, q.date, q.since, vehicle_cds)
+        .await
+        .map_err(|e| db_failed(&state, "dtako-logs-added", &e))?;
+    let rows = rows.into_iter().map(DtakologView::from).collect();
+    Ok(Json(AddedLogs { until, rows }))
 }

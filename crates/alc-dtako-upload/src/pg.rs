@@ -2714,6 +2714,39 @@ pub async fn dtakologs(
     .await
 }
 
+/// `date` の 1 日分の [`sql::DTAKOLOGS_LAST_ADDED`] と、`since` (ミリ秒) が在ればそれより後に入った行 ([`sql::DTAKOLOGS_ADDED`])。
+pub async fn dtakologs_added(
+    pg: &mut PgClient,
+    tenant_id: Uuid,
+    date: NaiveDate,
+    since: Option<i64>,
+    vehicle_cds: Option<Vec<i32>>,
+) -> Result<(Option<i64>, Vec<DtakologRow>), tokio_postgres::Error> {
+    pg.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let day = date.to_string();
+            let next = date.succ_opt().unwrap_or(date).to_string();
+            let params: [Param; 5] = [
+                (&tenant_id, Type::UUID),
+                (&day, Type::TEXT),
+                (&next, Type::TEXT),
+                (&since, Type::INT8),
+                (&vehicle_cds, Type::INT4_ARRAY),
+            ];
+            let last = tx
+                .query_typed(sql::DTAKOLOGS_LAST_ADDED, &params[..3])
+                .await?;
+            let until = last.first().and_then(|r| r.get(0));
+            let rows = match since {
+                Some(_) => tx.query_typed(sql::DTAKOLOGS_ADDED, &params).await?,
+                None => Vec::new(),
+            };
+            Ok((until, rows.into_iter().map(dtakolog).collect()))
+        })
+    })
+    .await
+}
+
 // ---- 拘束時間の帳票 (W5c-3、Refs ippoan/rust-alc-api#680) ----
 
 /// [`sql::SELECT_RESTRAINT_DRIVER_NAME`]。乗務員が無ければ `Ok(None)`。

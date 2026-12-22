@@ -722,6 +722,25 @@ pub mod sql {
                  AND ($4::INTEGER IS NULL OR vehicle_cd = $4)
                ORDER BY data_date_time DESC"#;
 
+    /// 1 日分のうち、最後に入った行の `created_at` (ミリ秒。行が無ければ NULL)。`data_date_time` は `YYYY-MM-DDTHH:MM:SS+09:00` の
+    /// 文字列で入るので、主キーの索引が効くよう文字列のまま日付で挟む。$1 tenant_id / $2 その日 (`YYYY-MM-DD`) / $3 次の日。
+    pub const DTAKOLOGS_LAST_ADDED: &str = r#"SELECT (EXTRACT(EPOCH FROM MAX(created_at)) * 1000)::BIGINT
+               FROM alc_api.dtakologs
+               WHERE tenant_id = $1 AND data_date_time >= $2 AND data_date_time < $3"#;
+
+    /// 1 日分のうち、$4 (ミリ秒) より後に入った行 (画面が手元の分に継ぎ足す。Refs ippoan/alc-app#1214)。`created_at` は
+    /// transaction の始まりの時刻で、先に始まって後で commit された行が在りうるので、5 分手前から返す (重なりは画面が除く)。
+    /// $1〜$3 は [`DTAKOLOGS_LAST_ADDED`] と同じ / $5 車両CD の配列 (NULL なら全車)。
+    pub const DTAKOLOGS_ADDED: &str = r#"SELECT gps_direction, gps_latitude, gps_longitude, vehicle_cd,
+                      vehicle_name, driver_name, address_disp_c, data_date_time,
+                      address_disp_p, sub_driver_cd, all_state, recive_type_color_name,
+                      all_state_ex, state2, all_state_font_color, speed
+               FROM alc_api.dtakologs
+               WHERE tenant_id = $1 AND data_date_time >= $2 AND data_date_time < $3
+                 AND created_at > to_timestamp($4::BIGINT / 1000.0) - INTERVAL '5 minutes'
+                 AND ($5::INTEGER[] IS NULL OR vehicle_cd = ANY($5))
+               ORDER BY data_date_time, vehicle_cd"#;
+
     // ---- 拘束時間の帳票 `GET /restraint-report`・`POST /restraint-report/compare-csv` (W5c-3、Refs ippoan/rust-alc-api#680) ----
     // **rust-alc-api の `PgDtakoRestraintReportRepository` の 7 つの文と同じ**。
 
